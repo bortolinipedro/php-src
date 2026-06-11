@@ -248,6 +248,8 @@ PHP                                                                        NEWS
     (sebastian)
   . Fixed bug GH-22171 (Invalid auth header generation in
     http(s) stream wrapper). (David Carlier)
+  . Improved performance of htmlspecialchars() and htmlentities() with a SIMD
+    fast path for UTF-8 input. (Pedro Bortolini)
 
 - Streams:
   . Added new stream errors API including new StreamException, StreamError
