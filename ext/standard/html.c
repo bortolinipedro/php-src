@@ -44,6 +44,10 @@
 
 #include <zend_hash.h>
 #include "html_tables.h"
+#include "zend_simd.h"
+#ifdef XSSE2
+#include "zend_bitset.h"
+#endif
 
 /* Macro for disabling flag of translation of non-basic entities where this isn't supported.
  * Not appropriate for html_entity_decode/htmlspecialchars_decode */
@@ -1178,7 +1182,110 @@ PHPAPI zend_string *php_escape_html_entities_ex(const unsigned char *old, size_t
 	replaced = zend_string_alloc(maxlen, 0);
 	len = 0;
 	cursor = 0;
+
+#ifdef XSSE2
+	/* When only the basic entities can be substituted and the charset is UTF-8,
+	 * a run of ASCII bytes containing none of the basic special characters is
+	 * always copied through verbatim. Skip over such runs 16 bytes at a time and
+	 * copy them in bulk, leaving special characters, non-ASCII bytes (which need
+	 * UTF-8 validation) and the trailing <16 bytes to the generic code below.
+	 * ENT_HTML_SUBSTITUTE_DISALLOWED_CHARS is excluded because it may replace
+	 * ASCII control characters.
+	 * The bitmaps mark the bytes that must take the generic path: '&', '<', '>',
+	 * the quote characters covered by the flags, and non-ASCII bytes. They are
+	 * indexed by (flags & ENT_QUOTES). Testing the current byte before entering
+	 * the vector loop keeps inputs dominated by special or non-ASCII characters
+	 * at scalar-loop cost. */
+	static const uint32_t simd_skip_maps[4][8] = {
+		{0x00000000, 0x50000040, 0x00000000, 0x00000000,
+		 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}, /* ENT_HTML_QUOTE_NONE */
+		{0x00000000, 0x500000c0, 0x00000000, 0x00000000,
+		 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}, /* ENT_HTML_QUOTE_SINGLE */
+		{0x00000000, 0x50000044, 0x00000000, 0x00000000,
+		 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}, /* ENT_HTML_QUOTE_DOUBLE */
+		{0x00000000, 0x500000c4, 0x00000000, 0x00000000,
+		 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}, /* ENT_QUOTES */
+	};
+	const uint32_t *simd_skip_map = NULL;
+	if (!all && charset == cs_utf_8 && !(flags & ENT_HTML_SUBSTITUTE_DISALLOWED_CHARS)) {
+		simd_skip_map = simd_skip_maps[flags & ENT_QUOTES];
+	}
+#endif
+
 	while (cursor < oldlen) {
+#ifdef XSSE2
+		if (simd_skip_map && oldlen - cursor >= sizeof(__m128i)
+				&& EXPECTED(!ZEND_BIT_TEST(simd_skip_map, old[cursor]))) {
+			const __m128i v_amp  = _mm_set1_epi8('&');
+			const __m128i v_lt   = _mm_set1_epi8('<');
+			const __m128i v_gt   = _mm_set1_epi8('>');
+			size_t run_start = cursor;
+
+			do {
+				__m128i in = _mm_loadu_si128((const __m128i *)(old + cursor));
+				__m128i special = _mm_cmpeq_epi8(in, v_amp);
+				special = _mm_or_si128(special, _mm_cmpeq_epi8(in, v_lt));
+				special = _mm_or_si128(special, _mm_cmpeq_epi8(in, v_gt));
+				if (flags & ENT_HTML_QUOTE_DOUBLE) {
+					special = _mm_or_si128(special, _mm_cmpeq_epi8(in, _mm_set1_epi8('"')));
+				}
+				if (flags & ENT_HTML_QUOTE_SINGLE) {
+					special = _mm_or_si128(special, _mm_cmpeq_epi8(in, _mm_set1_epi8('\'')));
+				}
+				/* non-ASCII bytes have their top bit set, so OR-ing the input
+				 * itself makes the movemask pick them up as well */
+				special = _mm_or_si128(special, in);
+				uint32_t bits = (uint32_t)_mm_movemask_epi8(special);
+				if (bits) {
+					cursor += zend_ulong_ntz(bits);
+					break;
+				}
+				cursor += sizeof(__m128i);
+			} while (oldlen - cursor >= sizeof(__m128i));
+
+			if (cursor > run_start) {
+				size_t run = cursor - run_start;
+				if (maxlen - len < run + 40) {
+					replaced = zend_string_safe_realloc(replaced, maxlen, 1, run + 128, 0);
+					maxlen += run + 128;
+				}
+				memcpy(ZSTR_VAL(replaced) + len, old + run_start, run);
+				len += run;
+				if (cursor >= oldlen) {
+					break;
+				}
+			}
+		}
+		/* Runs of valid multibyte characters always pass through verbatim here:
+		 * validate them in a tight loop and copy them in bulk, falling back to
+		 * the generic code below on the first invalid sequence. The charset is
+		 * passed as a literal so the decoder specializes to its UTF-8 branch. */
+		if (simd_skip_map && old[cursor] >= 0x80) {
+			size_t run_start = cursor;
+			do {
+				size_t mb_before = cursor;
+				zend_result mb_status;
+				(void)get_next_char(cs_utf_8, old, oldlen, &cursor, &mb_status);
+				if (UNEXPECTED(mb_status == FAILURE)) {
+					cursor = mb_before;
+					break;
+				}
+			} while (cursor < oldlen && old[cursor] >= 0x80);
+			if (cursor > run_start) {
+				size_t run = cursor - run_start;
+				if (maxlen - len < run + 40) {
+					replaced = zend_string_safe_realloc(replaced, maxlen, 1, run + 128, 0);
+					maxlen += run + 128;
+				}
+				memcpy(ZSTR_VAL(replaced) + len, old + run_start, run);
+				len += run;
+				if (cursor >= oldlen) {
+					break;
+				}
+				continue;
+			}
+		}
+#endif
 		const unsigned char *mbsequence = NULL;
 		size_t mbseqlen					= 0,
 		       cursor_before			= cursor;
